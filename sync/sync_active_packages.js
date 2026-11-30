@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 
@@ -17,10 +16,8 @@ const MT_HEADERS = {
     Accept: 'application/vnd.api+json',
 };
 
-const CSV_FILE = path.join(__dirname, 'report-membership-details.csv');
-const MAP_FILE = path.join(__dirname, 'customer_map.json');
-const PACKAGE_CSV_FILE = path.join(__dirname, 'report-outstanding-credits.csv');
-const PACKAGE_MAP_FILE = path.join(__dirname, 'package_customer_map.json');
+// Independent of any CSV export: user emails come straight from the MT API
+// via ?include=user, so this script can run unattended on a schedule.
 // Separate output files so we never clobber the membership sync results
 const READY_FILE = path.join(__dirname, 'ready_packages.json');
 const FAILED_FILE = path.join(__dirname, 'failed_packages.json');
@@ -32,6 +29,10 @@ const COOLDOWN_MS = 3000;        // cooldown length between batches
 const USER_CONCURRENCY = 10;     // /users/{id} fallback parallelism
 const MAX_FETCH_RETRIES = 4;     // network / 5xx retries with backoff
 const NOW_MS = Date.now();        // fixed "now" for consistency within a single run
+
+// --dry-run: run the whole pipeline (fetch / match / write ready_packages.json
+// and failed_packages.json) but never POST to Klaviyo.
+const DRY_RUN = process.argv.includes('--dry-run');
 
 // ================= Klaviyo sync =================
 const KLAVIYO_API_KEY = process.env.KLAVIYO_PRIVATE_API_KEY;
@@ -183,80 +184,6 @@ async function mtFetch(queryPath) {
     }
 }
 
-// ================= CSV → email map =================
-function parseCsvLine(line) {
-    const values = [];
-    let current = '';
-    let inQuotes = false;
-    for (const char of line) {
-        if (char === '"') inQuotes = !inQuotes;
-        else if (char === ',' && !inQuotes) { values.push(current.trim().replace(/^"|"$/g, '')); current = ''; }
-        else current += char;
-    }
-    values.push(current.trim().replace(/^"|"$/g, ''));
-    return values;
-}
-
-async function loadOrGenerateCustomerMap() {
-    if (fs.existsSync(MAP_FILE)) {
-        console.log(`[init] Loading existing cache: ${MAP_FILE}`);
-        return JSON.parse(fs.readFileSync(MAP_FILE, 'utf-8'));
-    }
-
-    console.log(`[init] Generating map from CSV: ${CSV_FILE}`);
-    const rl = readline.createInterface({ input: fs.createReadStream(CSV_FILE, { encoding: 'utf-8' }), crlfDelay: Infinity });
-    const map = {};
-    let idIdx = -1, emailIdx = -1;
-
-    for await (const line of rl) {
-        if (!line.trim()) continue;
-        const cols = parseCsvLine(line);
-        if (idIdx === -1) {
-            idIdx = cols.indexOf('Customer ID');
-            emailIdx = cols.indexOf('Customer Email');
-            continue;
-        }
-        const id = cols[idIdx]?.trim();
-        const email = cols[emailIdx]?.trim().toLowerCase();
-        if (id && email?.includes('@')) map[id] = email;
-    }
-
-    fs.writeFileSync(MAP_FILE, JSON.stringify(map, null, 2), 'utf-8');
-    console.log(`[init] Map cached to ${MAP_FILE} with ${Object.keys(map).length} users`);
-    return map;
-}
-
-// Email map keyed by MT Customer ID, sourced from the outstanding-credits
-// report (covers package holders, including non-members).
-async function loadOrGeneratePackageEmailMap() {
-    if (fs.existsSync(PACKAGE_MAP_FILE)) {
-        console.log(`[init] Loading existing cache: ${PACKAGE_MAP_FILE}`);
-        return JSON.parse(fs.readFileSync(PACKAGE_MAP_FILE, 'utf-8'));
-    }
-
-    console.log(`[init] Generating package email map from CSV: ${PACKAGE_CSV_FILE}`);
-    const rl = readline.createInterface({ input: fs.createReadStream(PACKAGE_CSV_FILE, { encoding: 'utf-8' }), crlfDelay: Infinity });
-    const map = {};
-    let idIdx = -1, emailIdx = -1;
-
-    for await (const line of rl) {
-        if (!line.trim()) continue;
-        const cols = parseCsvLine(line);
-        if (idIdx === -1) {
-            idIdx = cols.indexOf('Customer ID');
-            emailIdx = cols.indexOf('Customer Email');
-            continue;
-        }
-        const id = cols[idIdx]?.trim();
-        const email = cols[emailIdx]?.trim().toLowerCase();
-        if (id && email?.includes('@')) map[id] = email;
-    }
-
-    fs.writeFileSync(PACKAGE_MAP_FILE, JSON.stringify(map, null, 2), 'utf-8');
-    console.log(`[init] Map cached to ${PACKAGE_MAP_FILE} with ${Object.keys(map).length} users`);
-    return map;
-}
-
 // ================= Usage helpers =================
 // A package is a parent credit_transaction: transaction_amount = credits granted,
 // remaining_credits_cache = credits left. Mirror handler_dev.getPackageCustomProperties.
@@ -278,9 +205,14 @@ function computePackageUsage(attrs) {
 // /users/{id} fallback for misses → sync to Klaviyo) before the next batch,
 // with a cooldown in between. Already-synced batches persist on disk and in
 // Klaviyo even if a later batch fails.
+//
+// Emails come from the relationship included in the same request
+// (?include=user → json.included[type=users]), so no CSV export is needed.
 async function fetchAndSyncActivePackages() {
-    const customerMap = await loadOrGeneratePackageEmailMap();
-    const listBase = `/credit_transactions?page_size=${PAGE_SIZE}&active=true`;
+    console.log(`Mode: ${DRY_RUN ? '🧊 dry-run (不会写入 Klaviyo)' : '🔴 LIVE (会写入 Klaviyo)'}`);
+    const listBase = `/credit_transactions?page_size=${PAGE_SIZE}&active=true&include=user`;
+    // userId → email, accumulated from every page's `included` array
+    const emailByUserId = new Map();
 
     // Build a ready record from a package (parent credit_transaction).
     // Returns null for expired packages so the caller can skip them.
@@ -335,6 +267,12 @@ async function fetchAndSyncActivePackages() {
                 batchEndPage = Math.min(page + PAGES_PER_COOLDOWN - 1, totalPages);
             }
             const items = json.data || [];
+            // Side-loaded users carry the email — no CSV / extra request needed
+            for (const inc of json.included || []) {
+                if (inc.type !== 'users') continue;
+                const email = inc.attributes?.email?.trim().toLowerCase();
+                if (email?.includes('@')) emailByUserId.set(inc.id, email);
+            }
             const roots = items.filter((t) => t.relationships?.parent_credit_transaction?.data === null);
             batchScanned += items.length;
             batchPackages.push(...roots);
@@ -344,13 +282,13 @@ async function fetchAndSyncActivePackages() {
         totalScanned += batchScanned;
         totalPackages += batchPackages.length;
 
-        // --- 2. Serialize + match email from CSV; collect unmatched ---
+        // --- 2. Serialize + match email from include=user; collect unmatched ---
         const batchReady = [];
         const unmatchedUsers = new Map();  // userId → array of package items
         for (const item of batchPackages) {
             const attrs = item.attributes;
             const userId = item.relationships?.user?.data?.id;
-            const email = customerMap[userId];
+            const email = emailByUserId.get(userId);
 
             if (!email) {
                 if (userId) {
@@ -373,7 +311,7 @@ async function fetchAndSyncActivePackages() {
 
         // --- 3. MT /users/{id} fallback for unmatched users (bounded concurrency) ---
         if (unmatchedUsers.size > 0) {
-            console.log(`  🔧 CSV missed ${unmatchedUsers.size} user(s), fetching from MT /users/{id}...`);
+            console.log(`  🔧 include=user missed ${unmatchedUsers.size} user(s), falling back to MT /users/{id}...`);
             const uniqueIds = [...unmatchedUsers.keys()];
             const fetchedMap = new Map();
             const queue = [...uniqueIds];
@@ -423,10 +361,14 @@ async function fetchAndSyncActivePackages() {
         fs.writeFileSync(FAILED_FILE, JSON.stringify(allFailedRecords, null, 2), 'utf-8');
 
         if (batchReady.length > 0) {
-            try {
-                klaviyoSynced += await syncToKlaviyo(batchReady);
-            } catch (err) {
-                console.error(`  ❌ Batch ${batchIndex} Klaviyo sync failed: ${err.message}`);
+            if (DRY_RUN) {
+                console.log(`  🧊 --dry-run: skipped Klaviyo sync for ${batchReady.length} record(s)`);
+            } else {
+                try {
+                    klaviyoSynced += await syncToKlaviyo(batchReady);
+                } catch (err) {
+                    console.error(`  ❌ Batch ${batchIndex} Klaviyo sync failed: ${err.message}`);
+                }
             }
         }
         console.log(`  ✅ Batch ${batchIndex} done: scanned ${batchScanned}, ${batchPackages.length} packages → ${batchReady.length} ready (synced ${klaviyoSynced} total)`);
@@ -445,6 +387,7 @@ async function fetchAndSyncActivePackages() {
     const skippedExpired = allSkipped.filter((s) => s.reason === 'expired').length;
 
     console.log('\n================ Summary ================');
+    console.log(`Mode                  : ${DRY_RUN ? 'dry-run (未写入 Klaviyo)' : 'live'}`);
     console.log(`Active rows scanned   : ${totalScanned}`);
     console.log(`Package roots         : ${totalPackages}`);
     console.log(`Batches processed     : ${batchIndex}`);
