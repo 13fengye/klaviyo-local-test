@@ -337,8 +337,18 @@ function hasPurchaseInCycle(purchaseDates, cycleStart, cycleEnd) {
 // Pass --sync-only to skip Phase 1 and re-sync from the existing file.
 async function fetchAndSyncActiveMemberships() {
     const syncOnly = process.argv.includes('--sync-only');
-    const customerMap = syncOnly ? {} : await loadOrGenerateCustomerMap();
-    const listBase = `/membership_instances?page_size=${PAGE_SIZE}&status=active&include=current_membership_transaction`;
+    const fetchOnly = process.argv.includes('--fetch-only');
+    // Emails now come from include=current_membership_transaction.user; the CSV
+    // cache is only a fallback, so a missing CSV is not fatal.
+    let customerMap = {};
+    if (!syncOnly) {
+        try {
+            customerMap = await loadOrGenerateCustomerMap();
+        } catch (e) {
+            console.warn(`[init] CSV email map unavailable (${e.message}); relying on MT included users`);
+        }
+    }
+    const listBase = `/membership_instances?page_size=${PAGE_SIZE}&status=active&include=current_membership_transaction.user`;
 
     // Accumulators across all batches (Phase 1)
     const allReadyRecords = [];
@@ -364,6 +374,7 @@ async function fetchAndSyncActiveMemberships() {
             // --- 1. Fetch this batch's membership pages ---
             const batchMemberships = [];
             const includedTxById = new Map();
+            const includedUserById = new Map();
             for (let p = page; p <= batchEndPage; p++) {
                 const url = `${listBase}&page=${p}`;
                 process.stdout.write(`  [fetch] Page ${p}/${totalPages} → ... `);
@@ -379,23 +390,55 @@ async function fetchAndSyncActiveMemberships() {
                 process.stdout.write(`OK (${count} memberships + ${includedCount} tx, ${Date.now() - t0}ms)\n`);
                 for (const m of json.data || []) batchMemberships.push(m);
                 for (const inc of json.included || []) {
-                    if (inc.type === 'membership_transactions') includedTxById.set(inc.id, inc.attributes);
+                    if (inc.type === 'membership_transactions') includedTxById.set(inc.id, inc);
+                    else if (inc.type === 'users') includedUserById.set(inc.id, inc);
                 }
                 if (p < batchEndPage) await new Promise((r) => setTimeout(r, PAGE_THROTTLE_MS));
             }
             totalMemberships += batchMemberships.length;
 
+            // --- 2. Prefetch package purchases for this batch's users ---
+            // Slowest, most 429-prone step: one credit_transactions walk per user.
+            const batchUserIds = new Set();
+            for (const item of batchMemberships) {
+                const txId = item.relationships?.current_membership_transaction?.data?.id;
+                const txRel = includedTxById.get(txId)?.relationships;
+                const uid = txRel?.user?.data?.id ?? item.relationships?.user?.data?.id;
+                if (uid) batchUserIds.add(uid);
+            }
+            const packageDatesByUser = new Map();
+            if (batchUserIds.size > 0) {
+                console.log(`  [prefetch] ${batchUserIds.size} user(s), ${USER_CONCURRENCY} worker(s)`);
+                const queue = [...batchUserIds];
+                await Promise.all(
+                    Array.from({ length: Math.min(USER_CONCURRENCY, queue.length) }, async () => {
+                        while (queue.length > 0) {
+                            const uid = queue.shift();
+                            try {
+                                packageDatesByUser.set(uid, await fetchUserPackagePurchaseDates(uid));
+                            } catch (e) {
+                                console.warn(`  ⚠️ Credit transactions fetch failed for User ${uid}: ${e.message}`);
+                            }
+                        }
+                    })
+                );
+            }
+
             // --- 3. Serialize this batch ---
-            // NOTE: has_additional_package_purchase is temporarily hardcoded to
-            // false. Computing it requires a credit_transactions fetch per user
-            // (the slowest, most 429-prone step). Re-enable step 2 below later.
             const batchReady = [];
             for (const item of batchMemberships) {
-                const userId = item.relationships?.user?.data?.id;
-                const email = customerMap[userId];
+                const txId = item.relationships?.current_membership_transaction?.data?.id;
+                const txResource = includedTxById.get(txId);
+                const tx = txResource?.attributes || {};
+                const userId = txResource?.relationships?.user?.data?.id
+                    ?? item.relationships?.user?.data?.id;
+                // Email comes from the included user; CSV map is only a fallback.
+                const email = (includedUserById.get(userId)?.attributes?.email || customerMap[userId] || '')
+                    .trim()
+                    .toLowerCase();
                 const attrs = item.attributes;
 
-                if (!email) {
+                if (!email || !email.includes('@')) {
                     allFailedRecords.push({
                         reason: 'email_not_matched',
                         user_id: userId,
@@ -405,14 +448,12 @@ async function fetchAndSyncActiveMemberships() {
                     continue;
                 }
 
-                const txId = item.relationships?.current_membership_transaction?.data?.id;
-                const tx = includedTxById.get(txId) || {};
                 const cycleStartRaw = tx.payment_interval_start_date || attrs.payment_interval_start_date;
                 const cycleEndRaw = tx.payment_interval_end_date || attrs.payment_interval_end_date;
                 const cycleStart = safeDate(cycleStartRaw);
                 const cycleEnd = safeDate(cycleEndRaw);
                 const usage = computeSessionUsage(attrs, tx);
-                const hasPkg = false; // TODO: hasPurchaseInCycle(packageDatesByUser.get(userId) || [], cycleStart, cycleEnd)
+                const hasPkg = hasPurchaseInCycle(packageDatesByUser.get(userId) || [], cycleStart, cycleEnd);
                 const expiryDate = resolveExpiryDate(attrs);
 
                 // Skip expired memberships; remaining===0 is kept.
@@ -466,15 +507,19 @@ async function fetchAndSyncActiveMemberships() {
     }
 
     // ===== Phase 2: read ready_records.json and sync to Klaviyo in batches =====
-    console.log('\n🚀 Phase 2: Sync to Klaviyo');
     let klaviyoSynced = 0;
-    try {
-        const recordsToSync = JSON.parse(fs.readFileSync(READY_FILE, 'utf-8'));
-        if (!Array.isArray(recordsToSync)) throw new Error(`${READY_FILE} is not a JSON array`);
-        console.log(`  ${recordsToSync.length} record(s) to sync from ${READY_FILE}`);
-        klaviyoSynced = await syncToKlaviyo(recordsToSync);
-    } catch (err) {
-        console.error('  ❌ Klaviyo sync failed:', err.message);
+    if (fetchOnly) {
+        console.log('\n⏭️  --fetch-only: skipping Klaviyo sync (data stays in ready_records.json)');
+    } else {
+        console.log('\n🚀 Phase 2: Sync to Klaviyo');
+        try {
+            const recordsToSync = JSON.parse(fs.readFileSync(READY_FILE, 'utf-8'));
+            if (!Array.isArray(recordsToSync)) throw new Error(`${READY_FILE} is not a JSON array`);
+            console.log(`  ${recordsToSync.length} record(s) to sync from ${READY_FILE}`);
+            klaviyoSynced = await syncToKlaviyo(recordsToSync);
+        } catch (err) {
+            console.error('  ❌ Klaviyo sync failed:', err.message);
+        }
     }
 
     // --- Final summary ---
@@ -489,7 +534,7 @@ async function fetchAndSyncActiveMemberships() {
         console.log(`Unmatched emails      : ${unmatched}`);
         console.log(`Skipped (expired)     : ${skippedExpired}`);
     }
-    console.log(`Klaviyo upserted      : ${klaviyoSynced}`);
+    if (!fetchOnly) console.log(`Klaviyo upserted      : ${klaviyoSynced}`);
     console.log(`Klaviyo ready file    : ${READY_FILE}`);
     console.log(`Failed records file   : ${FAILED_FILE}`);
     console.log('==========================================');
