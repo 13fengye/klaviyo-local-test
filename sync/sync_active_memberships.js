@@ -17,8 +17,10 @@ const MT_HEADERS = {
     Accept: 'application/vnd.api+json',
 };
 
-const CSV_FILE = path.join(__dirname, 'report-membership-details.csv');
+const CSV_CANDIDATES = ['report-membership-details.csv', 'report-customers-details.csv'];
 const MAP_FILE = path.join(__dirname, 'customer_map.json');
+const PACKAGE_MAP_FILE = path.join(__dirname, 'package_customer_map.json');
+const EMAIL_CACHE_FILE = path.join(__dirname, 'user_email_cache.json');
 const READY_FILE = path.join(__dirname, 'ready_records.json');
 const FAILED_FILE = path.join(__dirname, 'failed_records.json');
 
@@ -46,10 +48,12 @@ const KLAVIYO_HEADERS = {
 };
 
 // Convert local ready records into Klaviyo data-source-record shape:
-// object_record carries the custom-object fields; relationships.Email links
-// the record to the profile by email.
+// object_record carries the custom-object fields; relationships.email links
+// the record to the profile by email. Internal meta fields (user_id,
+// current_cycle_start_date, user_email) are stripped out — they live only in
+// ready_records.json for sync_package_purchase_flags.js to consume.
 function buildKlaviyoRecords(readyRecords) {
-    return readyRecords.map(({ user_email, ...object_record }) => ({
+    return readyRecords.map(({ user_email, user_id, current_cycle_start_date, ...object_record }) => ({
         type: 'data-source-record',
         attributes: {
             record: {
@@ -147,9 +151,8 @@ const mtMetrics = {
     throttles: 0,
     throttleWaitMs: 0,
     successfulRequestTimeMs: 0,
-    creditTransactionRequests: 0,
-    creditTransactionSuccessfulPages: 0,
-    creditTransactionRecords: 0,
+    emailCacheHits: 0,
+    emailLookups: 0,
 };
 
 async function waitForMtThrottle() {
@@ -166,16 +169,13 @@ async function mtFetch(queryPath) {
         // Respect any active global throttle before sending
         await waitForMtThrottle();
         try {
-            const isCreditTransactionRequest = queryPath.startsWith('/credit_transactions');
             const requestStartedAt = Date.now();
             mtMetrics.requests++;
-            if (isCreditTransactionRequest) mtMetrics.creditTransactionRequests++;
 
             const res = await fetch(url, { headers: MT_HEADERS });
             if (res.ok) {
                 mtMetrics.successfulRequests++;
                 mtMetrics.successfulRequestTimeMs += Date.now() - requestStartedAt;
-                if (isCreditTransactionRequest) mtMetrics.creditTransactionSuccessfulPages++;
                 return res.json();
             }
             const detail = await res.text().catch(() => '(no response body)');
@@ -246,32 +246,100 @@ function parseCsvLine(line) {
 }
 
 async function loadOrGenerateCustomerMap() {
+    // Prefer a fresh CSV export over the cached map, so newly exported users
+    // make it into the email cache. Column names differ between reports:
+    // "Customer Email" (membership report) vs "Email" (customers report).
+    for (const name of CSV_CANDIDATES) {
+        const file = path.join(__dirname, name);
+        if (!fs.existsSync(file)) continue;
+
+        console.log(`[init] Parsing customer map from ${name}`);
+        const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf-8' }), crlfDelay: Infinity });
+        const map = {};
+        let idIdx = -1, emailIdx = -1;
+
+        for await (const line of rl) {
+            if (!line.trim()) continue;
+            const cols = parseCsvLine(line);
+            if (idIdx === -1) {
+                idIdx = cols.indexOf('Customer ID');
+                emailIdx = cols.indexOf('Customer Email') !== -1
+                    ? cols.indexOf('Customer Email')
+                    : cols.indexOf('Email');
+                if (idIdx === -1 || emailIdx === -1) {
+                    console.warn(`[init] ${name} has no Customer ID / Email column, skipping`);
+                    break;
+                }
+                continue;
+            }
+            const id = cols[idIdx]?.trim();
+            const email = cols[emailIdx]?.trim().toLowerCase();
+            if (id && email?.includes('@')) map[id] = email;
+        }
+
+        if (Object.keys(map).length === 0) continue;
+
+        fs.writeFileSync(MAP_FILE, JSON.stringify(map, null, 2), 'utf-8');
+        console.log(`[init] ${Object.keys(map).length} user(s) parsed from ${name} → ${path.basename(MAP_FILE)}`);
+        return map;
+    }
+
     if (fs.existsSync(MAP_FILE)) {
-        console.log(`[init] Loading existing cache: ${MAP_FILE}`);
+        console.log(`[init] No CSV found, loading cached map: ${path.basename(MAP_FILE)}`);
         return JSON.parse(fs.readFileSync(MAP_FILE, 'utf-8'));
     }
 
-    console.log(`[init] Generating map from CSV: ${CSV_FILE}`);
-    const rl = readline.createInterface({ input: fs.createReadStream(CSV_FILE, { encoding: 'utf-8' }), crlfDelay: Infinity });
-    const map = {};
-    let idIdx = -1, emailIdx = -1;
+    throw new Error(`no customer CSV found (${CSV_CANDIDATES.join(', ')}) and no ${path.basename(MAP_FILE)}`);
+}
 
-    for await (const line of rl) {
-        if (!line.trim()) continue;
-        const cols = parseCsvLine(line);
-        if (idIdx === -1) {
-            idIdx = cols.indexOf('Customer ID');
-            emailIdx = cols.indexOf('Customer Email');
-            continue;
+// ================= userId → email cache =================
+// `include=current_membership_transaction.user` made every memberships page
+// much heavier (MT joins the user resource per transaction). Instead we read
+// user ids from the JSON:API relationship linkage (returned even without
+// include) and resolve emails from a persistent cache, only calling
+// /users/{id} for users we have never seen.
+function loadEmailCache() {
+    const cache = new Map();
+    // Later files override earlier ones; the dedicated cache wins.
+    for (const file of [PACKAGE_MAP_FILE, MAP_FILE, EMAIL_CACHE_FILE]) {
+        if (!fs.existsSync(file)) continue;
+        try {
+            const obj = JSON.parse(fs.readFileSync(file, 'utf-8'));
+            let added = 0;
+            for (const [id, email] of Object.entries(obj)) {
+                if (typeof email !== 'string' || !email.includes('@')) continue;
+                cache.set(id, email.trim().toLowerCase());
+                added++;
+            }
+            console.log(`[email-cache] seeded ${added} user(s) from ${path.basename(file)}`);
+        } catch (e) {
+            console.warn(`[email-cache] failed to read ${file}: ${e.message}`);
         }
-        const id = cols[idIdx]?.trim();
-        const email = cols[emailIdx]?.trim().toLowerCase();
-        if (id && email?.includes('@')) map[id] = email;
     }
+    return cache;
+}
 
-    fs.writeFileSync(MAP_FILE, JSON.stringify(map, null, 2), 'utf-8');
-    console.log(`[init] Map cached to ${MAP_FILE} with ${Object.keys(map).length} users`);
-    return map;
+const emailCache = loadEmailCache();
+const emailInflight = new Map();
+
+function saveEmailCache() {
+    fs.writeFileSync(EMAIL_CACHE_FILE, JSON.stringify(Object.fromEntries(emailCache), null, 2), 'utf-8');
+}
+
+// Deduplicate concurrent lookups of the same user; evict failures so a later
+// batch can retry them.
+async function fetchUserEmail(userId) {
+    if (!userId) return '';
+    if (!emailInflight.has(userId)) {
+        const pending = mtFetch(`/users/${userId}`)
+            .then((json) => (json.data?.attributes?.email || '').trim().toLowerCase())
+            .catch((error) => {
+                emailInflight.delete(userId);
+                throw error;
+            });
+        emailInflight.set(userId, pending);
+    }
+    return emailInflight.get(userId);
 }
 
 // ================= Date & usage helpers =================
@@ -329,55 +397,16 @@ function resolveExpiryDate(attrs) {
         ?? null;
 }
 
-// ================= credit_transactions prefetch =================
-// A membership may span many transactions; keep timestamps of positive (purchase) rows only.
-async function fetchUserPackagePurchaseDates(userId) {
-    if (!userId) return [];
-    const dates = [];
-    for await (const item of paginateAll(`/credit_transactions?user=${userId}&page_size=100`)) {
-        mtMetrics.creditTransactionRecords++;
-        const a = item.attributes;
-        const isParent = item.relationships?.parent_credit_transaction?.data === null;
-        const isPurchase = a.origination_type === 'purchase';
-        if ((a.transaction_amount ?? 0) > 0 && isParent && isPurchase) dates.push(a.transaction_datetime);
-    }
-    return dates;
-}
-
-// Cache the in-flight Promise as well as its result. This prevents duplicate
-// requests when the same user appears in different membership batches or is
-// requested concurrently. Failed requests are evicted so a later attempt can retry.
-const packageDatesCache = new Map();
-
-async function getUserPackagePurchaseDates(userId) {
-    if (!userId) return [];
-
-    if (!packageDatesCache.has(userId)) {
-        const pending = fetchUserPackagePurchaseDates(userId).catch((error) => {
-            packageDatesCache.delete(userId);
-            throw error;
-        });
-        packageDatesCache.set(userId, pending);
-    }
-
-    return packageDatesCache.get(userId);
-}
-
-function hasPurchaseInCycle(purchaseDates, cycleStart, cycleEnd) {
-    if (!cycleStart) return false;
-    const start = cycleStart.getTime();
-    const end = cycleEnd ? cycleEnd.getTime() : Infinity;
-    return purchaseDates.some((dt) => {
-        const t = safeDate(dt)?.getTime();
-        return t != null && t >= start && t <= end;
-    });
-}
-
 // ================= Main pipeline =================
 // Two-phase design:
 //   Phase 1: fetch ALL memberships from MT (in 5-page batches to stay under
-//            rate limits), prefetch credit_transactions, serialize, and write
-//            the full result to ready_records.json / failed_records.json.
+//            rate limits), resolve emails from the userId → email cache
+//            (MT /users/{id} only on cache miss), serialize, and write the
+//            full result to ready_records.json / failed_records.json.
+//            has_additional_package_purchase is NOT computed here (the
+//            per-user credit_transactions walk is slow and 429-prone); it is
+//            carried over from the previous run and corrected by
+//            sync_package_purchase_flags.js.
 //   Phase 2: read ready_records.json back and sync to Klaviyo in batches of
 //            KLAVIYO_BATCH_SIZE, with 429 backoff.
 // Decoupling the two means MT throttling and Klaviyo throttling don't
@@ -386,25 +415,53 @@ function hasPurchaseInCycle(purchaseDates, cycleStart, cycleEnd) {
 async function fetchAndSyncActiveMemberships() {
     const syncOnly = process.argv.includes('--sync-only');
     const fetchOnly = process.argv.includes('--fetch-only');
-    // Emails now come from include=current_membership_transaction.user; the CSV
-    // cache is only a fallback, so a missing CSV is not fatal.
+    // Emails come from the persistent userId → email cache; the CSV map is an
+    // extra seed source and is optional (a missing CSV is not fatal).
     let customerMap = {};
     if (!syncOnly) {
         try {
             customerMap = await loadOrGenerateCustomerMap();
         } catch (e) {
-            console.warn(`[init] CSV email map unavailable (${e.message}); relying on MT included users`);
+            console.warn(`[init] CSV email map unavailable (${e.message}); relying on ${path.basename(EMAIL_CACHE_FILE)}`);
+        }
+        let seeded = 0;
+        for (const [id, email] of Object.entries(customerMap)) {
+            if (typeof email !== 'string' || !email.includes('@') || emailCache.has(id)) continue;
+            emailCache.set(id, email.trim().toLowerCase());
+            seeded++;
+        }
+        if (seeded > 0) {
+            saveEmailCache();
+            console.log(`[email-cache] +${seeded} new user(s) from CSV → ${path.basename(EMAIL_CACHE_FILE)} (total ${emailCache.size})`);
+        } else {
+            console.log(`[email-cache] no new user(s) from CSV (total ${emailCache.size})`);
         }
     }
-    const listBase = `/membership_instances?page_size=${PAGE_SIZE}&status=active&include=current_membership_transaction.user`;
+    // Drop `.user` from include: it makes every page far heavier. User ids come
+    // from relationship linkage and emails from the persistent cache below.
+    const listBase = `/membership_instances?page_size=${PAGE_SIZE}&status=active&include=current_membership_transaction`;
 
     // Accumulators across all batches (Phase 1)
     const allReadyRecords = [];
     const allFailedRecords = [];
     const allSkipped = [];
+    const unresolvedUserIds = new Set();
     let totalMemberships = 0;
     let totalPages = 1;
     let batchIndex = 0;
+
+    // Carry over previous run's flags so records keep their last known value
+    // until sync_package_purchase_flags.js recomputes them from MT.
+    const previousFlags = new Map();
+    try {
+        const prev = JSON.parse(fs.readFileSync(READY_FILE, 'utf-8'));
+        if (Array.isArray(prev)) {
+            for (const r of prev) {
+                if (r?.id) previousFlags.set(r.id, r.has_additional_package_purchase === true);
+            }
+        }
+        if (previousFlags.size > 0) console.log(`[init] Carried over ${previousFlags.size} previous flag(s) from ${path.basename(READY_FILE)}`);
+    } catch { /* first run, no previous file */ }
 
     let page = 1;
 
@@ -422,7 +479,6 @@ async function fetchAndSyncActiveMemberships() {
             // --- 1. Fetch this batch's membership pages ---
             const batchMemberships = [];
             const includedTxById = new Map();
-            const includedUserById = new Map();
             for (let p = page; p <= batchEndPage; p++) {
                 const url = `${listBase}&page=${p}`;
                 process.stdout.write(`  [fetch] Page ${p}/${totalPages} → ... `);
@@ -439,33 +495,47 @@ async function fetchAndSyncActiveMemberships() {
                 for (const m of json.data || []) batchMemberships.push(m);
                 for (const inc of json.included || []) {
                     if (inc.type === 'membership_transactions') includedTxById.set(inc.id, inc);
-                    else if (inc.type === 'users') includedUserById.set(inc.id, inc);
                 }
                 if (p < batchEndPage) await new Promise((r) => setTimeout(r, PAGE_THROTTLE_MS));
             }
             totalMemberships += batchMemberships.length;
 
-            // --- 2. Prefetch package purchases for this batch's users ---
-            // Slowest, most 429-prone step: one credit_transactions walk per user.
-            const batchUserIds = new Set();
-            for (const item of batchMemberships) {
+            // --- 2. Resolve user ids, then emails from the cache ---
+            const resolvedItems = batchMemberships.map((item) => {
                 const txId = item.relationships?.current_membership_transaction?.data?.id;
-                const txRel = includedTxById.get(txId)?.relationships;
-                const uid = txRel?.user?.data?.id ?? item.relationships?.user?.data?.id;
-                if (uid) batchUserIds.add(uid);
+                const txResource = includedTxById.get(txId);
+                const userId = txResource?.relationships?.user?.data?.id
+                    ?? item.relationships?.user?.data?.id;
+                return { item, txResource, userId };
+            });
+            const noUserId = resolvedItems.filter((r) => !r.userId).length;
+            if (noUserId > 0) {
+                console.warn(`  ⚠️ ${noUserId} membership(s) have no user id in relationship linkage`);
             }
-            const packageDatesByUser = new Map();
-            if (batchUserIds.size > 0) {
-                console.log(`  [prefetch] ${batchUserIds.size} user(s), ${USER_CONCURRENCY} worker(s)`);
-                const queue = [...batchUserIds];
+
+            const batchUserIds = [...new Set(resolvedItems.map((r) => r.userId).filter(Boolean))];
+            // Skip users already known to be unresolvable so we don't re-hit
+            // /users/{id} for deleted/unknown users on every batch.
+            const cacheMissIds = batchUserIds.filter((uid) => !emailCache.has(uid) && !unresolvedUserIds.has(uid));
+            mtMetrics.emailCacheHits += batchUserIds.length - cacheMissIds.length;
+            if (cacheMissIds.length > 0) {
+                console.log(`  [email] ${cacheMissIds.length}/${batchUserIds.length} user(s) not cached, fetching /users/{id}`);
+                const missQueue = [...cacheMissIds];
                 await Promise.all(
-                    Array.from({ length: Math.min(USER_CONCURRENCY, queue.length) }, async () => {
-                        while (queue.length > 0) {
-                            const uid = queue.shift();
+                    Array.from({ length: Math.min(USER_CONCURRENCY, missQueue.length) }, async () => {
+                        while (missQueue.length > 0) {
+                            const uid = missQueue.shift();
                             try {
-                                packageDatesByUser.set(uid, await getUserPackagePurchaseDates(uid));
+                                const email = await fetchUserEmail(uid);
+                                if (email) {
+                                    emailCache.set(uid, email);
+                                    mtMetrics.emailLookups++;
+                                } else {
+                                    unresolvedUserIds.add(uid);
+                                }
                             } catch (e) {
-                                console.warn(`  ⚠️ Credit transactions fetch failed for User ${uid}: ${e.message}`);
+                                unresolvedUserIds.add(uid);
+                                console.warn(`  ⚠️ /users/${uid} failed: ${e.message}`);
                             }
                         }
                     })
@@ -474,16 +544,10 @@ async function fetchAndSyncActiveMemberships() {
 
             // --- 3. Serialize this batch ---
             const batchReady = [];
-            for (const item of batchMemberships) {
-                const txId = item.relationships?.current_membership_transaction?.data?.id;
-                const txResource = includedTxById.get(txId);
+            for (const { item, txResource, userId } of resolvedItems) {
                 const tx = txResource?.attributes || {};
-                const userId = txResource?.relationships?.user?.data?.id
-                    ?? item.relationships?.user?.data?.id;
-                // Email comes from the included user; CSV map is only a fallback.
-                const email = (includedUserById.get(userId)?.attributes?.email || customerMap[userId] || '')
-                    .trim()
-                    .toLowerCase();
+                // Email comes from the persistent userId → email cache.
+                const email = userId ? (emailCache.get(userId) || '') : '';
                 const attrs = item.attributes;
 
                 if (!email || !email.includes('@')) {
@@ -498,10 +562,7 @@ async function fetchAndSyncActiveMemberships() {
 
                 const cycleStartRaw = tx.payment_interval_start_date || attrs.payment_interval_start_date;
                 const cycleEndRaw = tx.payment_interval_end_date || attrs.payment_interval_end_date;
-                const cycleStart = safeDate(cycleStartRaw);
-                const cycleEnd = safeDate(cycleEndRaw);
                 const usage = computeSessionUsage(attrs, tx);
-                const hasPkg = hasPurchaseInCycle(packageDatesByUser.get(userId) || [], cycleStart, cycleEnd);
                 const expiryDate = resolveExpiryDate(attrs);
 
                 // Skip expired memberships; remaining===0 is kept.
@@ -517,6 +578,7 @@ async function fetchAndSyncActiveMemberships() {
 
                 batchReady.push({
                     user_email: email,
+                    user_id: userId,
                     id: item.id,
                     name: attrs.membership_name,
                     start_date: attrs.start_date || attrs.calculated_start_datetime,
@@ -525,16 +587,23 @@ async function fetchAndSyncActiveMemberships() {
                     membership_status: attrs.status,
                     type: 'membership',
                     current_cycle_end_date: cycleEndRaw || null,
+                    // Internal metadata for sync_package_purchase_flags.js; stripped from Klaviyo payloads.
+                    current_cycle_start_date: cycleStartRaw || null,
                     session_usage_percentage: usage.pct,
                     session_remaining: usage.remaining,
                     total_sessions_included: usage.total,
-                    has_additional_package_purchase: hasPkg,
+                    // Last known value from previous run; recomputed by sync_package_purchase_flags.js
+                    has_additional_package_purchase: previousFlags.get(item.id) ?? false,
                     is_rolling_contract: isRollingContract,
                 });
             }
             allReadyRecords.push(...batchReady);
 
             console.log(`  ✅ Batch ${batchIndex} done: ${batchMemberships.length} memberships → ${batchReady.length} ready (total ${allReadyRecords.length})`);
+
+            // Persist the email cache after every batch so crashes don't lose
+            // the /users/{id} lookups already paid for.
+            saveEmailCache();
 
             page = batchEndPage + 1;
 
@@ -585,6 +654,7 @@ async function fetchAndSyncActiveMemberships() {
     if (!fetchOnly) console.log(`Klaviyo upserted      : ${klaviyoSynced}`);
     console.log(`Klaviyo ready file    : ${READY_FILE}`);
     console.log(`Failed records file   : ${FAILED_FILE}`);
+    console.log(`Email cache file      : ${EMAIL_CACHE_FILE}`);
     console.log('=============== MT API Metrics ===============');
     console.log(`MT requests           : ${mtMetrics.requests}`);
     console.log(`MT successful         : ${mtMetrics.successfulRequests}`);
@@ -597,10 +667,10 @@ async function fetchAndSyncActiveMemberships() {
             : 0
         }ms`
     );
-    console.log(`Credit tx requests    : ${mtMetrics.creditTransactionRequests}`);
-    console.log(`Credit tx pages OK    : ${mtMetrics.creditTransactionSuccessfulPages}`);
-    console.log(`Credit tx records     : ${mtMetrics.creditTransactionRecords}`);
-    console.log(`Unique users cached   : ${packageDatesCache.size}`);
+    console.log(`Email cache hits      : ${mtMetrics.emailCacheHits}`);
+    console.log(`Email lookups (/users): ${mtMetrics.emailLookups}`);
+    console.log(`Unresolved users      : ${unresolvedUserIds.size}`);
+    console.log(`Email cache size      : ${emailCache.size}`);
     console.log('==============================================');
 }
 
