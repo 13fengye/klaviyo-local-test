@@ -137,6 +137,21 @@ function canonicalizeQuery(queryPath) {
 // the rate-limit window permanently open (which makes MT's penalty grow
 // exponentially: 2s → 8s → 16s → 32s → ...).
 let mtThrottleUntil = 0;
+
+// Lightweight runtime metrics. These help identify whether time is spent
+// waiting on MT rate limits or processing a large number of API pages.
+const mtMetrics = {
+    requests: 0,
+    successfulRequests: 0,
+    retries: 0,
+    throttles: 0,
+    throttleWaitMs: 0,
+    successfulRequestTimeMs: 0,
+    creditTransactionRequests: 0,
+    creditTransactionSuccessfulPages: 0,
+    creditTransactionRecords: 0,
+};
+
 async function waitForMtThrottle() {
     const now = Date.now();
     if (now < mtThrottleUntil) {
@@ -151,14 +166,25 @@ async function mtFetch(queryPath) {
         // Respect any active global throttle before sending
         await waitForMtThrottle();
         try {
+            const isCreditTransactionRequest = queryPath.startsWith('/credit_transactions');
+            const requestStartedAt = Date.now();
+            mtMetrics.requests++;
+            if (isCreditTransactionRequest) mtMetrics.creditTransactionRequests++;
+
             const res = await fetch(url, { headers: MT_HEADERS });
-            if (res.ok) return res.json();
+            if (res.ok) {
+                mtMetrics.successfulRequests++;
+                mtMetrics.successfulRequestTimeMs += Date.now() - requestStartedAt;
+                if (isCreditTransactionRequest) mtMetrics.creditTransactionSuccessfulPages++;
+                return res.json();
+            }
             const detail = await res.text().catch(() => '(no response body)');
 
             // 429 throttled — wait the hinted duration and retry.
             // Does NOT consume MAX_FETCH_RETRIES budget. Sets the global
             // throttle so all concurrent workers pause together.
             if (res.status === 429) {
+                mtMetrics.throttles++;
                 const retryAfter = res.headers.get('retry-after');
                 const match = detail.match(/Expected available in (\d+) seconds/i);
                 const waitSec = retryAfter
@@ -166,6 +192,7 @@ async function mtFetch(queryPath) {
                     : (match ? parseInt(match[1], 10) : 60);
                 const waitMs = (waitSec + 5) * 1000;  // +5s buffer
                 mtThrottleUntil = Date.now() + waitMs;
+                mtMetrics.throttleWaitMs += waitMs;
                 console.warn(`  ⏳ 429 throttled, ALL workers pausing ${waitSec + 5}s (until ${new Date(mtThrottleUntil).toLocaleTimeString()}) — ${url}`);
                 await waitForMtThrottle();
                 continue;
@@ -176,6 +203,7 @@ async function mtFetch(queryPath) {
             throw new Error(`MT API [${res.status}] ${url}: ${detail.slice(0, 300)}`);
         } catch (e) {
             attempt++;
+            mtMetrics.retries++;
             if (attempt > MAX_FETCH_RETRIES) throw e;
             const wait = 2 ** attempt * 500;
             console.warn(`  ⚠️ fetch failed (${e.message}), retrying in ${wait}ms (attempt ${attempt}/${MAX_FETCH_RETRIES})`);
@@ -307,12 +335,32 @@ async function fetchUserPackagePurchaseDates(userId) {
     if (!userId) return [];
     const dates = [];
     for await (const item of paginateAll(`/credit_transactions?user=${userId}&page_size=100`)) {
+        mtMetrics.creditTransactionRecords++;
         const a = item.attributes;
         const isParent = item.relationships?.parent_credit_transaction?.data === null;
         const isPurchase = a.origination_type === 'purchase';
         if ((a.transaction_amount ?? 0) > 0 && isParent && isPurchase) dates.push(a.transaction_datetime);
     }
     return dates;
+}
+
+// Cache the in-flight Promise as well as its result. This prevents duplicate
+// requests when the same user appears in different membership batches or is
+// requested concurrently. Failed requests are evicted so a later attempt can retry.
+const packageDatesCache = new Map();
+
+async function getUserPackagePurchaseDates(userId) {
+    if (!userId) return [];
+
+    if (!packageDatesCache.has(userId)) {
+        const pending = fetchUserPackagePurchaseDates(userId).catch((error) => {
+            packageDatesCache.delete(userId);
+            throw error;
+        });
+        packageDatesCache.set(userId, pending);
+    }
+
+    return packageDatesCache.get(userId);
 }
 
 function hasPurchaseInCycle(purchaseDates, cycleStart, cycleEnd) {
@@ -415,7 +463,7 @@ async function fetchAndSyncActiveMemberships() {
                         while (queue.length > 0) {
                             const uid = queue.shift();
                             try {
-                                packageDatesByUser.set(uid, await fetchUserPackagePurchaseDates(uid));
+                                packageDatesByUser.set(uid, await getUserPackagePurchaseDates(uid));
                             } catch (e) {
                                 console.warn(`  ⚠️ Credit transactions fetch failed for User ${uid}: ${e.message}`);
                             }
@@ -537,7 +585,23 @@ async function fetchAndSyncActiveMemberships() {
     if (!fetchOnly) console.log(`Klaviyo upserted      : ${klaviyoSynced}`);
     console.log(`Klaviyo ready file    : ${READY_FILE}`);
     console.log(`Failed records file   : ${FAILED_FILE}`);
-    console.log('==========================================');
+    console.log('=============== MT API Metrics ===============');
+    console.log(`MT requests           : ${mtMetrics.requests}`);
+    console.log(`MT successful         : ${mtMetrics.successfulRequests}`);
+    console.log(`MT retries            : ${mtMetrics.retries}`);
+    console.log(`MT 429 events         : ${mtMetrics.throttles}`);
+    console.log(`MT 429 wait           : ${(mtMetrics.throttleWaitMs / 1000).toFixed(1)}s`);
+    console.log(
+        `MT avg successful req : ${mtMetrics.successfulRequests
+            ? (mtMetrics.successfulRequestTimeMs / mtMetrics.successfulRequests).toFixed(0)
+            : 0
+        }ms`
+    );
+    console.log(`Credit tx requests    : ${mtMetrics.creditTransactionRequests}`);
+    console.log(`Credit tx pages OK    : ${mtMetrics.creditTransactionSuccessfulPages}`);
+    console.log(`Credit tx records     : ${mtMetrics.creditTransactionRecords}`);
+    console.log(`Unique users cached   : ${packageDatesCache.size}`);
+    console.log('==============================================');
 }
 
 fetchAndSyncActiveMemberships().catch((err) => {
